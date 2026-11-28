@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { DEMO_LISTINGS, demoListingById } from "@/lib/data/demo";
 import { listingImageUrl } from "@/lib/storage-url";
+import { sanitizeSearchTerm } from "@/lib/search";
 import type { Listing, ListingWithSeller } from "@/lib/types";
 import type { ListingCategory } from "@/lib/constants";
 
@@ -21,6 +22,44 @@ export type CatalogFilters = {
  * Catalog query. Runs against Supabase when configured, otherwise returns the
  * demo dataset so the UI is fully reviewable without a backend.
  */
+/**
+ * The listing select string.
+ *
+ * `inquiry_count` comes from the `listings_with_counts` view rather than an
+ * embedded PostgREST aggregate: embedded aggregates (`inquiries(count)`)
+ * require `db-aggregates-enabled`, which defaults to OFF on Supabase and
+ * would make every catalog query fail with PGRST123.
+ *
+ * The seller is embedded through `public_profiles` — a view that exposes
+ * only the display fields. The raw `profiles` table is not readable by
+ * anonymous visitors, because it carries `email` and `role`.
+ */
+const LISTING_SELECT = `
+  *,
+  seller:public_profiles!listings_seller_id_fkey(id, full_name, avatar_url),
+  listing_images(id, listing_id, storage_path, position, created_at)
+`;
+
+/**
+ * Normalizes a search term for use in a PostgREST `ilike` filter.
+ *
+ * Escapes LIKE wildcards (`%`, `_`) and strips the characters PostgREST's
+ * filter grammar treats as structure, so a user's input cannot reshape the
+ * filter. Also caps the length to bound query cost.
+ */
+export { sanitizeSearchTerm };
+
+/** Normalizes a raw listing row into the shape the UI expects. */
+function toListingWithSeller(row: Record<string, unknown>): ListingWithSeller {
+  const listing = row as unknown as ListingWithSeller;
+  const rawCount = listing.inquiry_count;
+  return {
+    ...listing,
+    images: (listing.images ?? []).sort((a, b) => a.position - b.position),
+    inquiry_count: typeof rawCount === "number" ? rawCount : 0,
+  };
+}
+
 export const getListings = cache(async (filters: CatalogFilters = {}): Promise<ListingWithSeller[]> => {
   if (!isSupabaseConfigured) return filterDemoListings(filters);
 
@@ -28,11 +67,8 @@ export const getListings = cache(async (filters: CatalogFilters = {}): Promise<L
   const { query, category, sort = "newest", status = "active" } = filters;
 
   let builder = supabase
-    .from("listings")
-    .select(
-      "*, seller:profiles!listings_seller_id_fkey(id, full_name, avatar_url), listing_images(id, listing_id, storage_path, position, created_at)",
-      { count: "exact" },
-    );
+    .from("listings_with_counts")
+    .select(LISTING_SELECT, { count: "exact" });
 
   if (status === "active") {
     builder = builder.eq("status", "active");
@@ -45,8 +81,15 @@ export const getListings = cache(async (filters: CatalogFilters = {}): Promise<L
   }
 
   if (query?.trim()) {
-    const term = query.trim();
-    builder = builder.or(`title.ilike.%${term}%,description.ilike.%${term}%`);
+    const term = sanitizeSearchTerm(query);
+    if (term) {
+      // Parameterized per-column filters. `.or()` with an interpolated string
+      // is NOT safe — PostgREST filter grammar treats commas and parens as
+      // structure, so a term containing them would rewrite the filter.
+      builder = builder.or(
+        `title.ilike.%${term}%,description.ilike.%${term}%,pickup_area.ilike.%${term}%`,
+      );
+    }
   }
 
   if (sort === "price_asc") builder = builder.order("price_cents", { ascending: true });
@@ -59,12 +102,8 @@ export const getListings = cache(async (filters: CatalogFilters = {}): Promise<L
     return [];
   }
 
-  const listings = (data ?? []) as unknown as ListingWithSeller[];
-  return listings.map((listing) => ({
-    ...listing,
-    images: (listing.images ?? []).sort((a, b) => a.position - b.position),
-    inquiry_count: 0,
-  }));
+  const listings = (data ?? []) as unknown as Record<string, unknown>[];
+  return listings.map(toListingWithSeller);
 });
 
 function filterDemoListings(filters: CatalogFilters): ListingWithSeller[] {
@@ -102,10 +141,8 @@ export const getListingById = cache(async (id: string): Promise<ListingWithSelle
 
   const supabase = await createClient();
   const { data, error } = await supabase
-    .from("listings")
-    .select(
-      "*, seller:profiles!listings_seller_id_fkey(id, full_name, avatar_url), listing_images(id, listing_id, storage_path, position, created_at)",
-    )
+    .from("listings_with_counts")
+    .select(LISTING_SELECT)
     .eq("id", id)
     .maybeSingle();
 
@@ -115,12 +152,7 @@ export const getListingById = cache(async (id: string): Promise<ListingWithSelle
   }
   if (!data) return null;
 
-  const listing = data as unknown as ListingWithSeller;
-  return {
-    ...listing,
-    images: (listing.images ?? []).sort((a, b) => a.position - b.position),
-    inquiry_count: 0,
-  };
+  return toListingWithSeller(data as unknown as Record<string, unknown>);
 });
 
 /** All listings owned by a seller, newest first. */
@@ -131,10 +163,8 @@ export const getSellerListings = cache(async (sellerId: string): Promise<Listing
 
   const supabase = await createClient();
   const { data, error } = await supabase
-    .from("listings")
-    .select(
-      "*, seller:profiles!listings_seller_id_fkey(id, full_name, avatar_url), listing_images(id, listing_id, storage_path, position, created_at)",
-    )
+    .from("listings_with_counts")
+    .select(LISTING_SELECT)
     .eq("seller_id", sellerId)
     .order("created_at", { ascending: false });
 
@@ -143,11 +173,7 @@ export const getSellerListings = cache(async (sellerId: string): Promise<Listing
     return [];
   }
 
-  return ((data ?? []) as unknown as ListingWithSeller[]).map((listing) => ({
-    ...listing,
-    images: (listing.images ?? []).sort((a, b) => a.position - b.position),
-    inquiry_count: 0,
-  }));
+  return ((data ?? []) as unknown as Record<string, unknown>[]).map(toListingWithSeller);
 });
 
 export type { Listing };

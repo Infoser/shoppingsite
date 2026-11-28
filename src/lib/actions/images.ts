@@ -127,17 +127,25 @@ export async function removeListingImage(
     return fail("That photo does not belong to this listing.");
   }
 
-  const { error: deleteError } = await supabase
+  // Delete the row first and only remove the storage object for the row that
+  // was actually deleted. Removing the object unconditionally could delete a
+  // photo belonging to a different listing.
+  const { data: deleted, error: deleteError } = await supabase
     .from("listing_images")
     .delete()
     .eq("listing_id", listingId)
-    .eq("storage_path", storagePath);
+    .eq("storage_path", storagePath)
+    .select("storage_path");
 
   if (deleteError) {
     console.error("[removeListingImage]", deleteError.message);
     return fail("We couldn't remove that photo. Please try again.");
   }
 
-  await supabase.storage.from("listing-images").remove([storagePath]);
+  if (!deleted || deleted.length === 0) {
+    return fail("That photo does not belong to this listing.");
+  }
+
+  await supabase.storage.from("listing-images").remove([deleted[0].storage_path]);
   return ok();
 }

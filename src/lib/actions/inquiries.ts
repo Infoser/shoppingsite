@@ -4,27 +4,19 @@ import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { fail, ok, type ActionResult } from "@/lib/actions/types";
-import { firstError, sendMessageSchema } from "@/lib/validations";
+import { getViewer } from "@/lib/actions/viewer";
+import { firstError, closeInquiryActionSchema, listingUpdateSchema, sendMessageSchema } from "@/lib/validations";
 import {
+  canCompleteSale,
   canPostMessage,
-  closeReasonFor,
   nextInquiryStatusAfterClose,
   nextInquiryStatusAfterLock,
   nextInquiryStatusAfterUnlock,
   nextStatusAfterLock,
-  nextStatusAfterSold,
   nextStatusAfterUnlock,
   systemMessageForListingUpdate,
 } from "@/lib/domain";
 import type { Inquiry, Listing, Message } from "@/lib/types";
-
-async function getViewer() {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  return { supabase, user };
-}
 
 async function loadInquiry(
   supabase: Awaited<ReturnType<typeof createClient>>,
@@ -79,13 +71,24 @@ export async function requestItem(listingId: string): Promise<ActionResult<{ inq
     .insert({
       listing_id: listingId,
       buyer_id: user.id,
-      seller_id: listing.seller_id,
       status: "open",
     })
     .select("id")
     .single();
 
   if (error) {
+    // A concurrent click may have created the inquiry first. The unique
+    // constraint rejects the duplicate, so re-read and return that thread
+    // instead of showing a spurious error.
+    if (error.code === "23505") {
+      const { data: raced } = await supabase
+        .from("inquiries")
+        .select("id")
+        .eq("listing_id", listingId)
+        .eq("buyer_id", user.id)
+        .maybeSingle();
+      if (raced) return ok({ inquiryId: raced.id });
+    }
     console.error("[requestItem]", error.message);
     return fail("We couldn't send your request. Please try again.");
   }
@@ -195,7 +198,13 @@ export async function lockInquiry(inquiryId: string): Promise<ActionResult> {
   if (listingError) {
     console.error("[lockInquiry] listing update", listingError.message);
     // Roll the inquiry back so the two stay consistent.
-    await supabase.from("inquiries").update({ status: "open", locked_at: null }).eq("id", inquiry.id);
+    const { error: rollbackError } = await supabase
+      .from("inquiries")
+      .update({ status: "open", locked_at: null })
+      .eq("id", inquiry.id);
+    if (rollbackError) {
+      console.error("[lockInquiry] rollback", rollbackError.message);
+    }
     return fail("We couldn't reserve this item. Please try again.");
   }
 
@@ -243,7 +252,13 @@ export async function unlockInquiry(inquiryId: string): Promise<ActionResult> {
 
   if (listingError) {
     console.error("[unlockInquiry] listing update", listingError.message);
-    await supabase.from("inquiries").update({ status: "locked" }).eq("id", inquiry.id);
+    const { error: rollbackError } = await supabase
+      .from("inquiries")
+      .update({ status: "locked", locked_at: inquiry.locked_at })
+      .eq("id", inquiry.id);
+    if (rollbackError) {
+      console.error("[unlockInquiry] rollback", rollbackError.message);
+    }
     return fail("We couldn't unlock this item. Please try again.");
   }
 
@@ -259,12 +274,19 @@ export async function unlockInquiry(inquiryId: string): Promise<ActionResult> {
  *  - sold         → the listing is marked sold
  *  - deal_failed  → the deal fell through; the item stays listed
  *  - declined     → the request is declined; the item stays listed
+ *
+ * The database does the whole close in one transaction (the `close_inquiry`
+ * function), so the thread and the listing can never end up out of sync.
  */
 export async function closeInquiry(
   inquiryId: string,
   action: "sold" | "deal_failed" | "declined",
 ): Promise<ActionResult> {
   if (!isSupabaseConfigured) return fail("Supabase is not configured yet.");
+
+  const parsedAction = closeInquiryActionSchema.safeParse(action);
+  if (!parsedAction.success) return fail("That's not a valid action.");
+  action = parsedAction.data;
 
   const { supabase, user } = await getViewer();
   if (!user) return fail("You need to sign in.");
@@ -280,47 +302,31 @@ export async function closeInquiry(
   if (!listing) return fail("That item no longer exists.");
 
   if (action === "sold") {
-    const listingTransition = nextStatusAfterSold(listing.status);
-    if (!listingTransition.ok) return fail(listingTransition.error);
-
-    const { error: inquiryError } = await supabase
-      .from("inquiries")
-      .update({ status: inquiryTransition.next, closed_reason: closeReasonFor(action) })
-      .eq("id", inquiry.id);
-
-    if (inquiryError) {
-      console.error("[closeInquiry:sold] inquiry update", inquiryError.message);
-      return fail("We couldn't close the conversation. Please try again.");
+    // The item must be reserved FOR the buyer in this thread. Otherwise the
+    // seller could close one buyer's open request as "sold" and sell an
+    // item that belongs to somebody else's reservation.
+    if (
+      !canCompleteSale({
+        listingStatus: listing.status as Listing["status"],
+        listingLockedTo: listing.locked_to,
+        inquiryStatus: inquiry.status as Inquiry["status"],
+        buyerId: inquiry.buyer_id,
+      })
+    ) {
+      return fail("This item is not reserved for this buyer, so it can't be marked as sold.");
     }
+  }
 
-    const { error: listingError } = await supabase
-      .from("listings")
-      .update({ status: listingTransition.next })
-      .eq("id", listing.id);
+  const { error } = await supabase.rpc("close_inquiry", {
+    inquiry_uuid: inquiry.id,
+    close_action: action,
+  });
 
-    if (listingError) {
-      console.error("[closeInquiry:sold] listing update", listingError.message);
-      await supabase
-        .from("inquiries")
-        .update({ status: "locked", closed_reason: null })
-        .eq("id", inquiry.id);
-      return fail("We couldn't mark the item as sold. Please try again.");
-    }
-  } else {
-    const { error } = await supabase
-      .from("inquiries")
-      .update({ status: inquiryTransition.next, closed_reason: closeReasonFor(action) })
-      .eq("id", inquiry.id);
-
-    if (error) {
-      console.error("[closeInquiry]", error.message);
-      return fail("We couldn't close the conversation. Please try again.");
-    }
-
-    // Releasing the lock keeps the item available for other buyers.
-    if (listing.status === "locked" && listing.locked_to === inquiry.buyer_id) {
-      await supabase.from("listings").update({ status: "active", locked_to: null }).eq("id", listing.id);
-    }
+  if (error) {
+    console.error("[closeInquiry]", error.message);
+    // The database rejected the operation — most likely because the state
+    // changed between the check above and the write.
+    return fail("We couldn't close the conversation. Please try again.");
   }
 
   revalidatePath(`/items/${inquiry.listing_id}`);
@@ -341,6 +347,9 @@ export async function updateListingFromThread(
 ): Promise<ActionResult> {
   if (!isSupabaseConfigured) return fail("Supabase is not configured yet.");
 
+  const parsed = listingUpdateSchema.safeParse(change);
+  if (!parsed.success) return fail(firstError(parsed.error));
+
   const { supabase, user } = await getViewer();
   if (!user) return fail("You need to sign in.");
 
@@ -349,10 +358,33 @@ export async function updateListingFromThread(
   if (inquiry.seller_id !== user.id) return fail("Only the owner can change the item details.");
 
   const patch: Record<string, unknown> = {};
-  if (change.priceCents !== undefined) patch.price_cents = change.priceCents;
-  if (change.priceMode !== undefined) patch.price_mode = change.priceMode;
-  if (change.pickupArea !== undefined) patch.pickup_area = change.pickupArea;
-  if (change.priceMode === "free") patch.price_cents = 0;
+  if (parsed.data.priceCents !== undefined) patch.price_cents = parsed.data.priceCents;
+  if (parsed.data.priceMode !== undefined) patch.price_mode = parsed.data.priceMode;
+  if (parsed.data.pickupArea !== undefined) patch.pickup_area = parsed.data.pickupArea;
+
+  // The listing's current price mode decides how a price change is applied.
+  // A "free" listing cannot carry a price, so setting one would violate the
+  // database's `listings_free_has_no_price` check.
+  const { data: current } = await supabase
+    .from("listings")
+    .select("price_cents, price_mode")
+    .eq("id", inquiry.listing_id)
+    .maybeSingle();
+
+  if (!current) return fail("That item no longer exists.");
+
+  if (parsed.data.priceMode === "free") {
+    patch.price_cents = 0;
+  } else if (parsed.data.priceCents !== undefined && current.price_mode === "free") {
+    // Changing the amount of a free item implicitly makes it priced.
+    patch.price_mode = "fixed";
+  } else if (parsed.data.priceMode !== undefined && parsed.data.priceCents === undefined) {
+    // Switching from "free" to a priced mode without an amount would leave
+    // the listing at ₹0.
+    if (current.price_cents === 0) {
+      return fail("Enter a price when switching to a priced option.");
+    }
+  }
 
   if (Object.keys(patch).length === 0) return fail("Nothing to update.");
 
@@ -362,7 +394,7 @@ export async function updateListingFromThread(
     return fail("We couldn't update the item. Please try again.");
   }
 
-  const systemMessage = systemMessageForListingUpdate(change);
+  const systemMessage = systemMessageForListingUpdate(parsed.data);
   if (systemMessage) {
     await supabase.from("messages").insert({
       inquiry_id: inquiry.id,

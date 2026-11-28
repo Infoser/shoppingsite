@@ -8,8 +8,8 @@ import type { Inquiry, InquiryWithListing, MessageWithAuthor } from "@/lib/types
 const INQUIRY_SELECT = `
   *,
   listing:listings!inquiries_listing_id_fkey(id, title, status, price_cents, price_mode),
-  buyer:profiles!inquiries_buyer_id_fkey(id, full_name, avatar_url),
-  seller:profiles!inquiries_seller_id_fkey(id, full_name, avatar_url),
+  buyer:public_profiles!inquiries_buyer_id_fkey(id, full_name, avatar_url),
+  seller:public_profiles!inquiries_seller_id_fkey(id, full_name, avatar_url),
   messages(id, inquiry_id, author_id, category, body, created_at)
 `;
 
@@ -119,7 +119,7 @@ export const getThreadMessages = cache(
     const supabase = await createClient();
     const { data, error } = await supabase
       .from("messages")
-      .select("*, author:profiles!messages_author_id_fkey(id, full_name, avatar_url)")
+      .select("*, author:public_profiles!messages_author_id_fkey(id, full_name, avatar_url)")
       .eq("inquiry_id", inquiryId)
       .order("created_at", { ascending: true });
 

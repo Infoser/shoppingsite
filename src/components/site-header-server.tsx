@@ -12,9 +12,9 @@ export async function SiteHeader() {
   const headerUser: HeaderUser = user
     ? {
         id: user.id,
-        name: profile?.full_name ?? (user.user_metadata?.full_name as string) ?? null,
+        name: profile?.full_name ?? user.fullName,
         email: user.email ?? "",
-        avatarUrl: profile?.avatar_url ?? (user.user_metadata?.avatar_url as string) ?? null,
+        avatarUrl: profile?.avatar_url ?? user.avatarUrl,
         role: profile?.role ?? "student",
       }
     : null;

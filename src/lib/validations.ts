@@ -108,6 +108,24 @@ export const reportThreadSchema = z.object({
 
 export const reasonCodeSchema = z.enum(REPORT_REASONS);
 
+/** Price / pickup update made by a seller from inside a thread. */
+export const listingUpdateSchema = z
+  .object({
+    priceCents: priceCentsSchema.optional(),
+    priceMode: z.enum(PRICE_MODES).optional(),
+    pickupArea: pickupAreaSchema.optional(),
+  })
+  .refine((value) => Object.keys(value).length > 0, {
+    message: "Nothing to update",
+  })
+  .refine((value) => value.priceMode !== "free" || value.priceCents === undefined, {
+    message: "A free item cannot have a price",
+    path: ["priceCents"],
+  });
+
+/** The ways a seller can close a thread. */
+export const closeInquiryActionSchema = z.enum(["sold", "deal_failed", "declined"]);
+
 export const imageFileSchema = z
   .file({ error: "Pick an image" })
   .max(MAX_IMAGE_BYTES, "Each image must be 5 MB or smaller")

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  canCompleteSale,
   canHideListing,
   canLockListing,
   canManageInquiry,
@@ -178,6 +179,35 @@ describe("owner actions", () => {
     expect(canManageInquiry(SELLER, SELLER)).toBe(true);
     expect(canManageInquiry(BUYER, SELLER)).toBe(false);
     expect(canManageInquiry(STRANGER, SELLER)).toBe(false);
+  });
+});
+
+describe("canCompleteSale", () => {
+  const sale = {
+    listingStatus: "locked" as const,
+    listingLockedTo: BUYER,
+    inquiryStatus: "locked" as const,
+    buyerId: BUYER,
+  };
+
+  it("allows completing a sale on the reserved thread", () => {
+    expect(canCompleteSale(sale)).toBe(true);
+  });
+
+  it("refuses when the item is reserved for a different buyer", () => {
+    // The seller must not be able to close one buyer's open request as
+    // "sold" and sell an item reserved for somebody else.
+    expect(canCompleteSale({ ...sale, listingLockedTo: STRANGER })).toBe(false);
+  });
+
+  it("refuses when the item is not reserved", () => {
+    expect(canCompleteSale({ ...sale, listingStatus: "active" })).toBe(false);
+    expect(canCompleteSale({ ...sale, listingLockedTo: null })).toBe(false);
+  });
+
+  it("refuses when the thread itself is not locked", () => {
+    expect(canCompleteSale({ ...sale, inquiryStatus: "open" })).toBe(false);
+    expect(canCompleteSale({ ...sale, inquiryStatus: "closed" })).toBe(false);
   });
 });
 

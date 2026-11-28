@@ -64,6 +64,33 @@ export function nextStatusAfterSold(status: ListingStatus): TransitionResult<Lis
   return { ok: true, next: "sold" };
 }
 
+/**
+ * Whether a thread may be completed as a sale.
+ *
+ * The item must be reserved, and it must be reserved FOR the buyer in this
+ * thread — otherwise the seller could close one buyer's open request as
+ * "sold" and sell an item that belongs to somebody else's reservation.
+ *
+ * The database enforces the same rule in `close_inquiry`.
+ */
+export function canCompleteSale({
+  listingStatus,
+  listingLockedTo,
+  inquiryStatus,
+  buyerId,
+}: {
+  listingStatus: ListingStatus;
+  listingLockedTo: string | null;
+  inquiryStatus: InquiryStatus;
+  buyerId: string;
+}): boolean {
+  return (
+    listingStatus === "locked" &&
+    inquiryStatus === "locked" &&
+    listingLockedTo === buyerId
+  );
+}
+
 /** Listing status after the owner soft-deletes it. */
 export function nextStatusAfterHide(status: ListingStatus): TransitionResult<ListingStatus> {
   if (!canHideListing(status)) {

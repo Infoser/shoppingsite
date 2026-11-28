@@ -34,7 +34,7 @@ export async function GET(request: NextRequest) {
   } = await supabase.auth.getUser();
 
   if (user) {
-    await syncAdminRole(user.id, user.email);
+    await syncAdminRole();
   }
 
   return NextResponse.redirect(`${origin}${safeNext}`);

@@ -21,7 +21,7 @@ export default async function AdminReportsPage() {
   const { data } = await supabase
     .from("reports")
     .select(
-      "*, inquiry:inquiries(*, listing:listings!inquiries_listing_id_fkey(id, title, status, price_cents, price_mode), buyer:profiles!inquiries_buyer_id_fkey(id, full_name, avatar_url), seller:profiles!inquiries_seller_id_fkey(id, full_name, avatar_url)), reporter:profiles!reports_reporter_id_fkey(id, full_name)",
+      "*, inquiry:inquiries(*, listing:listings!inquiries_listing_id_fkey(id, title, status, price_cents, price_mode), buyer:public_profiles!inquiries_buyer_id_fkey(id, full_name, avatar_url), seller:public_profiles!inquiries_seller_id_fkey(id, full_name, avatar_url)), reporter:public_profiles!reports_reporter_id_fkey(id, full_name)",
     )
     .order("created_at", { ascending: false })
     .limit(100);

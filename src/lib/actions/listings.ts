@@ -90,7 +90,29 @@ export async function updateListing(
   if (data.pickupArea !== undefined) patch.pickup_area = data.pickupArea;
   if (data.priceMode !== undefined) patch.price_mode = data.priceMode;
   if (data.priceCents !== undefined) patch.price_cents = data.priceCents;
-  if (data.priceMode === "free") patch.price_cents = 0;
+
+  // "Free" always means a zero price, and changing the amount of a free
+  // item implicitly makes it priced — a "free" listing cannot carry a
+  // price (the database rejects it).
+  const { data: current } = await supabase
+    .from("listings")
+    .select("price_cents, price_mode")
+    .eq("id", listingId)
+    .maybeSingle();
+
+  if (!current) return fail("That listing no longer exists.");
+
+  if (data.priceMode === "free") {
+    patch.price_cents = 0;
+  } else if (data.priceCents !== undefined && current.price_mode === "free") {
+    patch.price_mode = "fixed";
+  } else if (data.priceMode !== undefined && data.priceCents === undefined) {
+    // Switching from "free" to a priced mode without an amount would leave
+    // the listing at ₹0.
+    if (current.price_cents === 0) {
+      return fail("Enter a price when switching to a priced option.");
+    }
+  }
 
   const { error } = await supabase.from("listings").update(patch).eq("id", listingId);
   if (error) {

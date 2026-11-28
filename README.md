@@ -66,7 +66,6 @@ UI immediately. Mutations are disabled until the backend is connected.
 | `NEXT_PUBLIC_SUPABASE_URL` | Yes | Your Supabase project URL |
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Yes | Publishable/anon key — safe for the browser. **Never** put the `service_role` key here. |
 | `NEXT_PUBLIC_SITE_URL` | Yes | Public site origin, used to build the OAuth redirect URL |
-| `ADMIN_EMAILS` | No | Comma-separated emails promoted to the `admin` role on first sign-in |
 
 ---
 
@@ -112,9 +111,19 @@ JPEG/PNG/WebP/AVIF MIME types. Object paths are prefixed with the uploader's uid
 
 ### 4. Admin role
 
-Set `ADMIN_EMAILS` to your email (comma-separated for several). On first sign-in the server
-promotes that profile to `admin`. Admins get a moderation queue at `/admin/reports`. Clients can
-never set their own role — the RLS policy pins `role` to its existing value on update.
+The admin allowlist lives in the **database**, not in an environment variable, so it cannot be
+tampered with from the client. After applying the migrations, add your email once — via the SQL
+editor or with the service role:
+
+```sql
+insert into public.admin_emails (email) values ('you@example.com');
+```
+
+A user whose email is on that list receives the `admin` role automatically when the signup
+trigger creates their profile. Admins get a moderation queue at `/admin/reports`. Clients can
+never set their own role: the `role` column is excluded from the `profiles` UPDATE grant, and the
+role is only ever written by a `SECURITY DEFINER` function that reads the allowlist table, which
+itself is readable only by the service role.
 
 ---
 
@@ -129,7 +138,6 @@ never set their own role — the RLS policy pins `role` to its existing value on
    - `NEXT_PUBLIC_SUPABASE_URL`
    - `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
    - `NEXT_PUBLIC_SITE_URL` (your production domain, e.g. `https://bitmart.vercel.app`)
-   - `ADMIN_EMAILS`
 5. Deploy.
 
 ### Via the Vercel CLI
@@ -211,6 +219,24 @@ create unique index inquiries_one_locked_per_listing_idx
   where status = 'locked';
 ```
 
+Every state change is also validated by a trigger, so a hand-crafted API request cannot move a
+listing or a thread into an illegal state. The allowed transitions are exactly the ones in the
+lifecycle diagrams above.
+
+### Database objects
+
+| Object | Purpose |
+|---|---|
+| `listings_with_counts` | View adding `inquiry_count` to listings. Used by the catalog so the request count is one round trip. It exposes a count and nothing else from `inquiries` — no inquiry id, buyer id, message or timestamp. |
+| `public_profiles` | View exposing only `id`, `full_name`, `avatar_url`, `created_at`. The raw `profiles` table carries `email` and `role`, which clients never see. |
+| `admin_emails` | Table of addresses that receive the `admin` role. Readable and writable only by the service role. |
+| `set_admin_role(uuid)` | `SECURITY DEFINER` function that syncs a profile's role with the allowlist. A user may only sync their own role. |
+| `close_inquiry(uuid, close_reason)` | `SECURITY DEFINER` function that closes a thread and updates the listing in a single transaction, so the two can never disagree. An item can only be sold through the thread that holds the reservation. |
+| `sync_inquiry_seller()` | Trigger that derives `inquiries.seller_id` from the listing, so a client can never point a thread at the wrong seller. |
+| `enforce_inquiry_transition()` | Trigger that rejects illegal thread transitions, and requires every thread to start open. |
+| `enforce_listing_transition()` | Trigger that rejects illegal listing transitions. |
+| `storage_validate_listing_image()` | Trigger that enforces the `{user_id}/{listing_id}/{file}` object path shape. |
+
 ### Lifecycle
 
 ```
@@ -240,8 +266,18 @@ Rules:
   ownership predicate.
 - Authorization uses `getClaims()` (JWT signature verification), never `getSession()`.
 - The `service_role` key is never used in client code.
-- Admin role is server-owned and seeded from `ADMIN_EMAILS`; the client cannot self-assign it.
-- Storage write/delete policies require the path prefix to match `auth.uid()`.
+- Admin role is server-owned and seeded from the `admin_emails` table; the client cannot self-assign it.
+- `profiles.email` and `profiles.role` are not exposed to the public key — the catalog reads the
+  `public_profiles` view instead. The raw `profiles` table is readable only by signed-in users.
+- Listings are never hard-deleted: the `DELETE` grant is revoked, and `inquiries` / `messages`
+  cascade from it, so a soft delete (`status = 'hidden'`) is the only way to remove an item.
+- UPDATE grants are column-scoped. `profiles.role` and `profiles.email` are not writable at all;
+  `listings.status` and `inquiries.status` are writable only by the row's owner and only through
+  legal transitions.
+- The catalog's request count comes from a view that exposes a count and nothing else, so the
+  private inquiry threads are never readable by anyone but their participants.
+- Storage write/delete policies require the path prefix to match `auth.uid()`, and a trigger
+  enforces the `{user_id}/{listing_id}/{file}` object path shape.
 - All server actions re-check authentication, ownership, and state on every mutation.
 - No payment data is collected, stored, or processed.
 

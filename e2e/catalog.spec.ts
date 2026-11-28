@@ -31,13 +31,15 @@ test.describe("Public catalog", () => {
 
     await page.getByRole("article").first().getByRole("link").first().click();
 
-    await expect(page).toHaveURL(/\/items\/[0-9a-f-]+/);
+    // Wait for the client-side navigation to commit before asserting.
+    await page.waitForURL(/\/items\/[0-9a-f-]+/);
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   });
 
   test("redirects a logged-out request to sign in", async ({ page }) => {
     await page.goto("/");
     await page.getByRole("article").first().getByRole("link").first().click();
+    await page.waitForURL(/\/items\/[0-9a-f-]+/);
 
     await page.getByRole("button", { name: /i want this item/i }).click();
 

@@ -160,7 +160,7 @@ inquiry:  open ──lock──> locked ──mark sold──> closed (sold)
 - Supabase Auth, Google provider only, **any email address** accepted (no college-domain restriction).
 - Sessions stored in cookies via `@supabase/ssr`; middleware refreshes the session and protects `/items/new`, `/inbox`, `/threads`, `/my-items`, `/admin`.
 - `profiles` table: `id` (uuid, PK, FK → `auth.users`), `email`, `full_name`, `avatar_url`, `role` (`student`\|`admin`), `created_at`.
-- Role is `admin` when the profile's email is in the `ADMIN_EMAILS` env allowlist at first login; otherwise `student`. Users can never self-assign admin via the client (RLS blocks it).
+- Role is `admin` when the profile's email is in the `public.admin_emails` table (service-role only, writable by an operator) at signup; otherwise `student`. Users can never self-assign admin via the client (the `role` column is excluded from the UPDATE grant and the allowlist is not readable by clients).
 - On first sign-in, a trigger creates the `profiles` row from `auth.users`.
 
 ## Database (Postgres)
